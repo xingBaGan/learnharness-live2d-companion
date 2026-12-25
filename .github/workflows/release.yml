@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PLUGIN_ID: live2d-companion
+  PLUGIN_NAME: Live2D Companion
+  PLUGIN_VERSION: "1.0.0"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout plugin repository
+        uses: actions/checkout@v4
+
+      - name: Checkout LearnHarness for SDK types and package verifier
+        uses: actions/checkout@v4
+        with:
+          repository: amosblomqvist/learnharness
+          path: _learnharness
+          fetch-depth: 1
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install LearnHarness dependencies (ignore native scripts)
+        run: npm --prefix _learnharness ci --ignore-scripts --no-audit --no-fund
+
+      - name: Generate plugin API v1 SDK types
+        run: node _learnharness/scripts/build-plugin-types.mjs .sdk
+
+      - name: Install plugin dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck, test, and build
+        run: npm run typecheck && npm test && npm run build
+
+      - name: Package release ZIP
+        run: |
+          ZIP_NAME="${PLUGIN_ID}-${PLUGIN_VERSION}.zip"
+          rm -f "${ZIP_NAME}"
+          (cd dist && zip -r -X "../${ZIP_NAME}" .)
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          ls -lh "${ZIP_NAME}"
+          sha256sum "${ZIP_NAME}"
+
+      - name: Verify release ZIP with LearnHarness verifyCommunityPluginPackage
+        run: |
+          ./_learnharness/node_modules/.bin/tsx -e '
+            import fs from "node:fs";
+            import { verifyCommunityPluginPackage } from "./_learnharness/src/server/community-plugin-package.ts";
+            const zipName = process.env.ZIP_NAME!;
+            const buf = fs.readFileSync(zipName);
+            const res = verifyCommunityPluginPackage(buf, {
+              expectedId: process.env.PLUGIN_ID,
+              expectedVersion: process.env.PLUGIN_VERSION,
+              expectedApiVersion: 1,
+              expectedMinAppVersion: "0.9.3",
+              appVersion: "0.9.3",
+            });
+            console.log("VERIFIED:", res.manifest.id, res.manifest.version, "files:", res.files.size, "sha256:", res.sha256);
+          '
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="v${PLUGIN_VERSION}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          NOTES="${PLUGIN_NAME} ${TAG} — LearnHarness API v1 community plugin (requires LearnHarness >= 0.9.3). License: MITNC-1.1 (LicenseRef-MITNC-1.1)."
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ZIP_NAME}" --clobber
+            gh release edit "${TAG}" --draft=false --prerelease=false --title "${PLUGIN_NAME} ${TAG}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" "${ZIP_NAME}" --title "${PLUGIN_NAME} ${TAG}" --notes "${NOTES}" --latest
+          fi
