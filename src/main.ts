@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import type { PluginFrontendContext, PluginSurfaceTarget } from "learnharness-plugin-api";
 import { setPluginAssetUrls } from "./ui/assets-context";
 import { createLocalTtsController, useTtsVersion, type LocalTtsController } from "./ui/use-local-tts";
+import { registerLive2dBridge } from "./ui/bridge";
 import { createCompanionStore, useCompanionVersion, type CompanionStore } from "./ui/companion-store";
 import { CompanionPanel } from "./ui/companion-panel";
 import { CompanionFocusStage } from "./ui/companion-focus-stage";
@@ -113,8 +114,15 @@ export function activate(ctx: PluginFrontendContext): void {
 
 	const tts = createLocalTtsController((op, input) => ctx.call(op, input));
 	const store = createCompanionStore(tts, (chatId) => ctx.call("session.read", { chatId }));
+	const unregBridge = registerLive2dBridge({
+		tts,
+		onReact: (expression) => {
+			store.triggerPreviewExpression(expression);
+		},
+	});
 
 	ctx.cleanup(() => {
+		unregBridge();
 		store.dispose();
 		tts.dispose();
 	});

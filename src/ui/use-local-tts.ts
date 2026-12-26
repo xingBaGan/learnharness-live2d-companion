@@ -46,6 +46,14 @@ interface QueueItem {
 	cancelled?: boolean;
 }
 
+export interface ExternalStepSpeakRequest {
+	stepId: string;
+	text: string;
+	onStart?: (info: { durationMs: number; engine: string }) => void;
+	onEnd?: () => void;
+	onError?: (reason: string) => void;
+}
+
 export interface LocalTtsController {
 	readonly prefs: LocalTtsPrefs;
 	readonly serverStatus: TtsStatusResponse | null;
@@ -64,6 +72,11 @@ export interface LocalTtsController {
 	enqueueStreamText(messageId: string, fullMarkdown: string): void;
 	flushStream(): void;
 	resetStream(): void;
+	acquireSpeechLock(owner: string): boolean;
+	releaseSpeechLock(owner?: string): void;
+	prefetchExternal(rawText: string): Promise<void>;
+	speakExternalStep(req: ExternalStepSpeakRequest): { cancel(): void };
+	stopExternalStep(stepId?: string): void;
 	stopAll(): void;
 	testVoice(): void;
 	dispose(): void;
@@ -126,6 +139,9 @@ export function createLocalTtsController(callBackend: TtsCallFn): LocalTtsContro
 
 	let chunker = new StreamingSpeechChunker({ skipCodeAndMath: prefs.skipCodeAndMath });
 	let streamMessageId: string | null = null;
+	let speechLockOwner: string | null = null;
+	let externalStepId: string | null = null;
+	const externalCache = new Map<string, Promise<{ audioBuffer?: AudioBuffer; engine: LocalTtsEngine } | null>>();
 
 	const emit = () => {
 		version += 1;
@@ -529,7 +545,7 @@ export function createLocalTtsController(callBackend: TtsCallFn): LocalTtsContro
 	};
 
 	const speakBubble = (bubbleText: string) => {
-		if (disposed || !prefs.enabled || !prefs.readBubbles) return;
+		if (disposed || !prefs.enabled || !prefs.readBubbles || speechLockOwner !== null) return;
 		const hasNonBubble = queue.some(
 			(it) => it.messageId !== "__bubble__" && it.status !== "done" && it.status !== "failed",
 		);
@@ -558,7 +574,7 @@ export function createLocalTtsController(callBackend: TtsCallFn): LocalTtsContro
 	};
 
 	const enqueueStreamText = (messageId: string, fullMarkdown: string) => {
-		if (disposed || !prefs.enabled || !prefs.autoReadStream) return;
+		if (disposed || !prefs.enabled || !prefs.autoReadStream || speechLockOwner !== null) return;
 		if (streamMessageId !== messageId) {
 			streamMessageId = messageId;
 			chunker = new StreamingSpeechChunker({ skipCodeAndMath: prefs.skipCodeAndMath });
@@ -568,9 +584,166 @@ export function createLocalTtsController(callBackend: TtsCallFn): LocalTtsContro
 	};
 
 	const flushStream = () => {
-		if (disposed || !prefs.enabled || !prefs.autoReadStream) return;
+		if (disposed || !prefs.enabled || !prefs.autoReadStream || speechLockOwner !== null) return;
 		const chunks = chunker.flush();
 		if (chunks.length > 0) enqueueChunks(chunks, streamMessageId);
+	};
+
+	const acquireSpeechLock = (owner: string): boolean => {
+		if (disposed || !owner.trim()) return false;
+		if (speechLockOwner !== null && speechLockOwner !== owner) return false;
+		const wasUnlocked = speechLockOwner === null;
+		speechLockOwner = owner;
+		if (wasUnlocked) stopAll();
+		return true;
+	};
+
+	const releaseSpeechLock = (owner?: string) => {
+		if (owner && speechLockOwner !== owner) return;
+		speechLockOwner = null;
+		externalStepId = null;
+	};
+
+	const fetchExternalAudio = (rawText: string): Promise<{ audioBuffer?: AudioBuffer; engine: LocalTtsEngine } | null> => {
+		const cleaned = sanitizeTextForSpeech(rawText, { skipCodeAndMath: true });
+		if (!cleaned || disposed) return Promise.resolve(null);
+		const key = `${prefs.engine}:${prefs.voice}:${prefs.rate.toFixed(2)}:${cleaned}`;
+		const hit = externalCache.get(key);
+		if (hit) return hit;
+		if (prefs.engine === "browser") return Promise.resolve({ engine: "browser" });
+		const task = callBackend<SynthesizeRpcResult>("tts.synthesize", {
+			text: cleaned,
+			engine: prefs.engine,
+			voice: prefs.voice,
+			rate: prefs.rate,
+		})
+			.then(async (res) => {
+				if (!res || !res.audioBase64) return { engine: "browser" as LocalTtsEngine };
+				const ctx = ensureAudioContext();
+				if (!ctx) return { engine: "browser" as LocalTtsEngine };
+				const decoded = await ctx.decodeAudioData(base64ToArrayBuffer(res.audioBase64));
+				return { audioBuffer: decoded, engine: res.engine ?? prefs.engine };
+			})
+			.catch(() => null);
+		if (externalCache.size > 16) {
+			const first = externalCache.keys().next().value;
+			if (first !== undefined) externalCache.delete(first);
+		}
+		externalCache.set(key, task);
+		return task;
+	};
+
+	const prefetchExternal = async (rawText: string): Promise<void> => {
+		await fetchExternalAudio(rawText);
+	};
+
+	const speakExternalStep = (req: ExternalStepSpeakRequest): { cancel(): void } => {
+		stopAll();
+		const gen = generation;
+		externalStepId = req.stepId;
+		let cancelled = false;
+
+		const cancel = () => {
+			if (cancelled) return;
+			cancelled = true;
+			if (externalStepId === req.stepId) {
+				externalStepId = null;
+				stopAll();
+			}
+		};
+
+		const cleaned = sanitizeTextForSpeech(req.text, { skipCodeAndMath: true });
+		if (!cleaned || disposed) {
+			req.onEnd?.();
+			return { cancel };
+		}
+
+		void fetchExternalAudio(cleaned).then((res) => {
+			if (cancelled || generation !== gen || disposed) return;
+			const ctx = ensureAudioContext();
+			if (!res || res.engine === "browser" || !res.audioBuffer || !ctx || !analyser) {
+				const estMs = Math.max(1200, Math.round(cleaned.length * 160));
+				req.onStart?.({ durationMs: estMs, engine: "browser" });
+				if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+					req.onError?.("no-audio");
+					return;
+				}
+				browserSpeaking = true;
+				browserPulse = 0.85;
+				isSpeakingAudio = true;
+				activeEngine = "browser";
+				activeMessageId = `__ext_${req.stepId}`;
+				startEnvelopeLoop();
+				emit();
+				const utter = new SpeechSynthesisUtterance(cleaned);
+				utter.rate = Math.max(0.8, Math.min(1.4, prefs.rate));
+				utter.lang = /[\u3400-\u9FFF]/.test(cleaned) ? "zh-CN" : "en-US";
+				const done = () => {
+					if (generation !== gen) return;
+					browserSpeaking = false;
+					isSpeakingAudio = false;
+					activeMessageId = null;
+					externalStepId = null;
+					stopEnvelopeLoop();
+					emit();
+					req.onEnd?.();
+				};
+				utter.onend = done;
+				utter.onerror = done;
+				try {
+					window.speechSynthesis.speak(utter);
+				} catch {
+					done();
+				}
+				return;
+			}
+
+			const durationMs = Math.max(400, Math.round(res.audioBuffer.duration * 1000));
+			const source = ctx.createBufferSource();
+			source.buffer = res.audioBuffer;
+			source.connect(analyser);
+			activeSource = source;
+			activeEngine = res.engine;
+			activeMessageId = `__ext_${req.stepId}`;
+			isSpeakingAudio = true;
+			startEnvelopeLoop();
+			emit();
+			source.onended = () => {
+				if (activeSource === source) activeSource = null;
+				try {
+					source.disconnect();
+				} catch {
+					/* ignore */
+				}
+				if (generation !== gen) return;
+				isSpeakingAudio = false;
+				activeMessageId = null;
+				externalStepId = null;
+				stopEnvelopeLoop();
+				emit();
+				req.onEnd?.();
+			};
+			try {
+				source.start(0);
+				req.onStart?.({ durationMs, engine: res.engine });
+			} catch {
+				activeSource = null;
+				isSpeakingAudio = false;
+				activeMessageId = null;
+				externalStepId = null;
+				stopEnvelopeLoop();
+				emit();
+				req.onError?.("play-failed");
+			}
+		});
+
+		return { cancel };
+	};
+
+	const stopExternalStep = (stepId?: string) => {
+		if (stepId && externalStepId !== stepId) return;
+		externalStepId = null;
+		stopAll();
 	};
 
 	const resetStream = () => {
@@ -647,10 +820,18 @@ export function createLocalTtsController(callBackend: TtsCallFn): LocalTtsContro
 		enqueueStreamText,
 		flushStream,
 		resetStream,
+		acquireSpeechLock,
+		releaseSpeechLock,
+		prefetchExternal,
+		speakExternalStep,
+		stopExternalStep,
 		stopAll,
 		testVoice,
 		dispose() {
 			disposed = true;
+			speechLockOwner = null;
+			externalStepId = null;
+			externalCache.clear();
 			stopDownloadPolling();
 			if (typeof document !== "undefined") {
 				document.removeEventListener("visibilitychange", onVisibility);

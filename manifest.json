@@ -3,7 +3,7 @@
   "id": "live2d-companion",
   "name": "Live2D Companion",
   "icon": "sparkles",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "minAppVersion": "0.9.3",
   "description": "Interactive WebGL 2.5D / Cubism Live2D teacher companion with built-in local Kokoro & Edge Neural TTS and 60fps real-time audio lip-sync.",
   "author": "xingBaGan",
